@@ -63,17 +63,33 @@ static bool startTWAI() {
   }
   return true;
 }
-static void stopTWAI() {
-  twai_stop();
-  twai_driver_uninstall();
-}
-static void recoverIfBusOff() {
-  twai_status_info_t s; twai_get_status_info(&s);
-  if (s.state == TWAI_STATE_BUS_OFF) {
-    Serial.println("[TWAI] BUS-OFF → restarting driver");
-    stopTWAI();
-    delay(50);
-    startTWAI();  // try a clean restart
+// Recovery is asynchronous. The driver transitions BUS_OFF -> RECOVERING
+// -> STOPPED. Restart only after STOPPED, keeping the installed driver.
+static bool checkBus() {
+  twai_status_info_t status = {};
+  if (twai_get_status_info(&status) != ESP_OK) {
+    Serial.println("[TWAI] Status unavailable; pausing TX");
+    return false;
+  }
+  switch (status.state) {
+    case TWAI_STATE_RUNNING:
+      return true;
+    case TWAI_STATE_BUS_OFF:
+      Serial.println(twai_initiate_recovery() == ESP_OK
+                         ? "[TWAI] Bus-off; recovery started"
+                         : "[TWAI] Could not initiate recovery");
+      return false;
+    case TWAI_STATE_RECOVERING:
+      return false;
+    case TWAI_STATE_STOPPED:
+      if (twai_start() != ESP_OK) {
+        Serial.println("[TWAI] Restart failed; will retry");
+        return false;
+      }
+      Serial.println("[TWAI] Restarted");
+      return true;
+    default:
+      return false;
   }
 }
 /* ============================ setup ================================== */
@@ -96,6 +112,21 @@ void setup() {
 /* ============================ loop =================================== */
 void loop() {
   const uint32_t now = millis();
+  static bool running = true;
+  static uint32_t lastCheck = 0;
+  static uint32_t enqueueErrors = 0;
+  if (now - lastCheck >= 1000UL) {
+    lastCheck = now;
+    if (enqueueErrors) {
+      Serial.printf("[TWAI] TX enqueue errors: %lu\n", (unsigned long)enqueueErrors);
+      enqueueErrors = 0;
+    }
+    running = checkBus();
+  }
+  if (!running) {
+    delay(1);
+    return;
+  }
   // Attempt sends when due
   for (int i = 0; i < 2; ++i) {
     // handle signed wrap-safe comparison
@@ -106,24 +137,13 @@ void loop() {
           txItems[i].next_due_ms += txItems[i].period_ms;
         } while ((int32_t)(now - txItems[i].next_due_ms) >= 0);
       } else {
-        // On TX error, check/recover bus; try again on next loop tick
-        Serial.println("[TWAI] TX error; checking bus …");
-        recoverIfBusOff();
-        // Nudge schedule forward minimally so we don't hot-loop on errors
+        // Count failed queue submissions, not on-wire delivery failures.
+        // Check immediately on the first error, then only at the health tick.
+        if (++enqueueErrors == 1) running = checkBus();
         txItems[i].next_due_ms = now + 5;
+        if (!running) break;
       }
     }
   }
-  // Lightweight health check occasionally
-  static uint32_t lastHealth = 0;
-  if (now - lastHealth >= 1000UL) {
-    lastHealth = now;
-    twai_status_info_t s; twai_get_status_info(&s);
-    if (s.state != TWAI_STATE_RUNNING) {
-      Serial.printf("[TWAI] State=%d — attempting recovery\n", (int)s.state);
-      recoverIfBusOff();
-    }
-  }
-  // Keep loop responsive without busy-wait
   delay(1);
 }
