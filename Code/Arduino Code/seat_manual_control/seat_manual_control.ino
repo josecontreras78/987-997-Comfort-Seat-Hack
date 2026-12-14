@@ -48,18 +48,23 @@ static void prepareFrames() {
   for (int i = 0; i < 8; ++i) txItems[1].msg.data[i] = 0x00;
   txItems[1].period_ms             = 100UL;
 }
+#include "Diagnostics.h"
+static bool recoveringBus = false;
 /* ---- TWAI helpers ---------------------------------------------------- */
 static bool startTWAI() {
   twai_general_config_t g =
       TWAI_GENERAL_CONFIG_DEFAULT(TX_GPIO_NUM, RX_GPIO_NUM, TWAI_MODE_NORMAL);
+#if SEAT_DIAGNOSTICS
+  g.alerts_enabled = TWAI_ALERT_TX_SUCCESS;
+#endif
   twai_timing_config_t  t = TWAI_TIMING_CONFIG_100KBITS();
   twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   if (twai_driver_install(&g, &t, &f) != ESP_OK) {
-    Serial.println("[TWAI] driver install failed");
+    initError = "install";
     return false;
   }
   if (twai_start() != ESP_OK) {
-    Serial.println("[TWAI] start failed");
+    initError = "start";
     twai_driver_uninstall();
     return false;
   }
@@ -70,25 +75,29 @@ static bool startTWAI() {
 static bool checkBus() {
   twai_status_info_t status = {};
   if (twai_get_status_info(&status) != ESP_OK) {
-    Serial.println("[TWAI] Status unavailable; pausing TX");
     return false;
   }
   switch (status.state) {
     case TWAI_STATE_RUNNING:
       return true;
     case TWAI_STATE_BUS_OFF:
-      Serial.println(twai_initiate_recovery() == ESP_OK
-                         ? "[TWAI] Bus-off; recovery started"
-                         : "[TWAI] Could not initiate recovery");
+      if (!recoveringBus) {
+        ++metrics.busOff;
+        recoveringBus = true;
+      }
+      ++metrics.recoveryAttempts;
+      twai_initiate_recovery();
       return false;
     case TWAI_STATE_RECOVERING:
       return false;
     case TWAI_STATE_STOPPED:
       if (twai_start() != ESP_OK) {
-        Serial.println("[TWAI] Restart failed; will retry");
         return false;
       }
-      Serial.println("[TWAI] Restarted");
+      if (recoveringBus) {
+        ++metrics.recovered;
+        recoveringBus = false;
+      }
       return true;
     default:
       return false;
@@ -96,60 +105,87 @@ static bool checkBus() {
 }
 /* ============================ setup ================================== */
 void setup() {
-  Serial.begin(115200);
+#if SEAT_DIAGNOSTICS
+  diagnostics.begin();
+#endif
   delay(50);
-  Serial.println("\n=== Nano ESP32-S3 | Minimal TWAI periodic TX @100k ===");
+  prepareFrames();
   disableWiFiAndBT();
   if (!startTWAI()) {
-    Serial.println("[FATAL] TWAI init failed. Halting.");
-    while (true) delay(1000);
+    return;
   }
-  prepareFrames();
   const uint32_t now = millis();
   // Apply initial offsets: item0 = 0 ms, item1 = 100 ms
   txItems[0].next_due_ms = now + 0UL;
   txItems[1].next_due_ms = now + 100UL;
-  Serial.println("[INFO] Streaming started. ID 0x165 @60s, ID 0x325 @100ms (offset 100ms).");
 }
 /* ============================ loop =================================== */
 void loop() {
   const uint32_t now = millis();
-  static bool running = true;
+  if (initError) {
+#if SEAT_DIAGNOSTICS
+    diagnostics.poll();
+#endif
+    delay(1);
+    return;
+  }
+
   static uint32_t lastCheck = 0;
   static uint32_t enqueueErrors = 0;
   if (now - lastCheck >= 1000UL) {
     lastCheck = now;
     if (enqueueErrors) {
-      Serial.printf("[TWAI] TX enqueue errors: %lu\n", (unsigned long)enqueueErrors);
+#if SEAT_DIAGNOSTICS
+      diagnostics.summarize(enqueueErrors);
+#endif
       enqueueErrors = 0;
     }
-    running = checkBus();
+    txEnabled = checkBus();
   }
-  if (!running) {
-    delay(1);
-    return;
-  }
+
   // Attempt sends when due
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; txEnabled && i < 2; ++i) {
     // handle signed wrap-safe comparison
     if ((int32_t)(now - txItems[i].next_due_ms) >= 0) {
+      ++metrics.attempted;
+      const uint32_t late = millis() - txItems[i].next_due_ms;
+      if (late > metrics.maxLateMs) {
+        metrics.maxLateMs = late;
+      }
       if (twai_transmit(&txItems[i].msg, pdMS_TO_TICKS(10)) == ESP_OK) {
+        ++metrics.queued;
         // Keep exact cadence: advance by integer multiples of period if we're behind
         do {
           txItems[i].next_due_ms += txItems[i].period_ms;
         } while ((int32_t)(now - txItems[i].next_due_ms) >= 0);
       } else {
+        ++metrics.rejected;
         // Count failed queue submissions, not on-wire delivery failures.
         // Check immediately on the first error, then only at the health tick.
         if (++enqueueErrors == 1) {
-          running = checkBus();
+          txEnabled = checkBus();
         }
         txItems[i].next_due_ms = now + 5;
-        if (!running) {
+        if (!txEnabled) {
           break;
         }
       }
     }
   }
+#if SEAT_DIAGNOSTICS
+  // Service diagnostics after scheduled work, even while TX is suspended.
+  uint32_t alerts = 0;
+  if (twai_read_alerts(&alerts, 0) == ESP_OK && (alerts & TWAI_ALERT_TX_SUCCESS)) {
+    ++metrics.successAlerts;
+  }
+  twai_message_t rx = {};
+  for (int i = 0; i < 8; ++i) {
+    if (twai_receive(&rx, 0) != ESP_OK) {
+      break;
+    }
+    ++metrics.received;
+  }
+  diagnostics.poll();
+#endif
   delay(1);
 }

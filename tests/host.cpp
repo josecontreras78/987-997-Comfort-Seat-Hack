@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <string>
 
 #define CHECK(expr) do { \
   if (!(expr)) { \
@@ -12,24 +13,31 @@
   } \
 } while (false)
 
-struct Halt {};
 uint32_t nowMs;
 uint32_t millis() { return nowMs; }
-void delay(unsigned long ms) {
-  if (ms == 1000) {
-    throw Halt{}; // Stop the simulated fatal loop on its first sleep.
-  }
-  nowMs += ms;
-}
+void delay(unsigned long ms) { nowMs += ms; }
 struct {
-  unsigned long reports = 0, errors = 0;
+  std::string input, output;
+  int space = 64;
+  bool connected = true;
+  operator bool() const { return connected; }
   void begin(int baud) { CHECK(baud == 115200); }
-  void println(const char*) {}
-  void printf(const char*, unsigned long count) {
-    ++reports;
-    errors = count;
+  void setTxTimeoutMs(int ms) { CHECK(ms == 0); }
+  int available() { return input.size(); }
+  int read() {
+    int c = input.at(0);
+    input.erase(0, 1);
+    return c;
+  }
+  int availableForWrite() { return space; }
+  size_t write(const uint8_t *data, size_t n) {
+    CHECK(connected && n > 0 && n <= 64 && n <= size_t(space));
+    n = n > 23 ? 23 : n; // Simulate partial writes.
+    output.append((const char *)data, n);
+    return n;
   }
 } Serial;
+struct { unsigned getFreeHeap() { return 12345; } } ESP;
 enum { WIFI_OFF, ESP_BT_CONTROLLER_STATUS_IDLE, ESP_BT_CONTROLLER_STATUS_ENABLED };
 struct {
   void disconnect(bool) {}
@@ -44,19 +52,38 @@ void btStop() {}
 
 enum { ESP_OK = 0, GPIO_NUM_18 = 18, GPIO_NUM_21 = 21, TWAI_MODE_NORMAL };
 enum State { TWAI_STATE_STOPPED, TWAI_STATE_RUNNING, TWAI_STATE_BUS_OFF, TWAI_STATE_RECOVERING };
-struct twai_status_info_t { State state; };
+struct twai_status_info_t { State state;
+  uint32_t tx_error_counter, rx_error_counter, msgs_to_tx, msgs_to_rx;
+  uint32_t tx_failed_count, rx_missed_count, rx_overrun_count, bus_error_count; };
 struct twai_message_t {
   uint32_t flags, identifier;
   uint8_t data_length_code, data[8];
 };
-struct twai_general_config_t { int tx, rx, mode; };
-#define TWAI_GENERAL_CONFIG_DEFAULT(tx, rx, mode) {tx, rx, mode}
+struct twai_general_config_t { int tx, rx, mode, alerts_enabled; };
+#define TWAI_GENERAL_CONFIG_DEFAULT(tx, rx, mode) {tx, rx, mode, 0}
 using twai_timing_config_t = int;
 using twai_filter_config_t = int;
 #define TWAI_TIMING_CONFIG_100KBITS() 100000
 #define TWAI_FILTER_CONFIG_ACCEPT_ALL() 0
 #define pdMS_TO_TICKS(ms) (ms)
 
+twai_status_info_t counters = {};
+enum { TWAI_ALERT_TX_SUCCESS = 2 };
+unsigned pending, alerts;
+int twai_read_alerts(uint32_t *a, int timeout) {
+  CHECK(!timeout);
+  *a = alerts;
+  alerts = 0;
+  return ESP_OK;
+}
+int twai_receive(twai_message_t *, int timeout) {
+  CHECK(!timeout);
+  if (!pending) {
+    return 1;
+  }
+  --pending;
+  return ESP_OK;
+}
 State state = TWAI_STATE_STOPPED;
 int installs, starts, uninstalls, checks, recoveries;
 bool failInstall, failStart, failStatus, failRecovery, failTx;
@@ -81,6 +108,7 @@ int twai_start() {
 int twai_get_status_info(twai_status_info_t* s) {
   ++checks;
   if (!failStatus) {
+    *s = counters;
     s->state = state;
   }
   return failStatus;
@@ -159,13 +187,13 @@ void late() {
   CHECK(attempts.size() == 3);
 }
 void startupFailure() {
-  try {
-    boot();
-    CHECK(false);
-  } catch (const Halt&) {
-    CHECK(installs == 1 && attempts.empty());
-    CHECK(starts == !failInstall && uninstalls == !failInstall);
-  }
+  boot();
+  Serial.input = "status\n";
+  tick(0);
+  tick(2000);
+  CHECK(installs == 1 && attempts.empty());
+  CHECK(starts == !failInstall && uninstalls == !failInstall);
+  CHECK(Serial.output == (failInstall ? "INIT_FAILED install\n" : "INIT_FAILED start\n"));
 }
 void statusFailure() {
   boot();
@@ -187,6 +215,7 @@ void busOff() {
   CHECK(attempts.size() == 1 && starts == 1 && recoveries == 1);
   state = TWAI_STATE_STOPPED;
   tick(2000);
+  CHECK(metrics.busOff == 1 && metrics.recovered == 1);
   CHECK(starts == 2 && attempts.size() == 3);
   CHECK(installs == 1 && uninstalls == 0);
 }
@@ -199,6 +228,7 @@ void recoveryRetry() {
   CHECK(recoveries == 1 && attempts.empty());
   failRecovery = false;
   tick(2000);
+  CHECK(metrics.busOff == 1 && metrics.recoveryAttempts == 2);
   CHECK(recoveries == 2 && state == TWAI_STATE_RECOVERING && attempts.empty());
 }
 void restartRetry() {
@@ -219,13 +249,15 @@ void enqueueFailure() {
   tick(4);
   CHECK(attempts.size() == 1);
   tick(5);
-  CHECK(attempts.size() == 2 && checks == 1 && Serial.reports == 0);
+  CHECK(attempts.size() == 2 && checks == 1 && Serial.output.empty());
   failTx = false;
   tick(10);
   CHECK(attempts.size() == 3 && attempts.back().identifier == 0x165);
   tick(1000);
   tick(2000);
-  CHECK(Serial.reports == 1 && Serial.errors == 2 && recoveries == 0);
+  tick(2001);
+  CHECK(Serial.output == "[TWAI] TX enqueue errors: 2\n" && recoveries == 0);
+  CHECK(metrics.attempted == metrics.queued + 2 && metrics.rejected == 2);
 }
 void silentBusOff() {
   boot();
@@ -233,8 +265,88 @@ void silentBusOff() {
   tick(1000);
   CHECK(attempts.empty() && recoveries == 1);
 }
+void ask(const std::string &request, const std::string &expected) {
+  Serial.output.clear();
+  Serial.input = request + "\r\n";
+  for (int i = 0; i < 40; ++i) {
+    loop();
+  }
+  CHECK(Serial.input.empty());
+  CHECK(Serial.output.find(expected) != std::string::npos);
+  CHECK(Serial.output.back() == '\n');
+}
+void commands() {
+  boot();
+  ask("help", "help status can stats uptime version config resetstats health");
+  ask("status", "controller=OK state=RUNNING");
+  ask("can", "tec=0 rec=0");
+  ask("config", "bitrate=100000 tx_gpio=21 rx_gpio=18 0x165_ms=60000 0x325_ms=100");
+  ask("version", "0.2.0-dev built");
+  ask("uptime", "uptime_ms=250");
+  counters.tx_error_counter = 3;
+  ask("health", "controller=WARN");
+  CHECK(attempts.size() == 3 && starts == 1 && recoveries == 0);
+}
+void statistics() {
+  boot();
+  pending = 10;
+  tick(0);
+  CHECK(pending == 2 && metrics.successAlerts == 0);
+  alerts = TWAI_ALERT_TX_SUCCESS;
+  counters.tx_failed_count = 4;
+  counters.rx_missed_count = 5;
+  counters.rx_overrun_count = 6;
+  counters.bus_error_count = 7;
+  tick(109);
+  ask("stats", "tx_attempted=2 tx_queued=2 enqueue_failed=0 tx_success_alerts=1 "
+      "tx_failed=4 rx_received=10 rx_missed=5 rx_overrun=6 bus_errors=7");
+  CHECK(Serial.output.find("max_late_ms=9") != std::string::npos);
+  ask("resetstats", "OK statistics reset");
+  ++counters.rx_missed_count;
+  ask("stats", "tx_failed=0 rx_received=0 rx_missed=1 rx_overrun=0 bus_errors=0");
+  CHECK(attempts.size() == 3 && starts == 1);
+}
+void badInput() {
+  boot();
+  ask("send", "ERR unknown");
+  ask(std::string(64, 'x') + "resetstats", "ERR invalid");
+  ask(std::string("resetstats\0", 11), "ERR invalid");
+  ask("health", "controller=OK");
+  CHECK(metrics.attempted == 2);
+}
+void backpressure() {
+  boot();
+  Serial.space = 0;
+  Serial.input = "stats\n" + std::string(5000, 'x');
+  for (int i = 0; i <= 500; ++i) {
+    tick(i);
+  }
+  CHECK(Serial.output.empty() && attempts.size() == 6);
+  Serial.space = 1;
+  for (int i = 501; i <= 1000; ++i) {
+    tick(i);
+  }
+  CHECK(Serial.output.find("max_late_ms=0\n") != std::string::npos);
+  CHECK(attempts.size() == 11);
+}
+void offline() {
+  Serial.connected = false;
+  cadence();
+}
+void consoleFault() {
+  boot();
+  state = TWAI_STATE_BUS_OFF;
+  tick(1000);
+  ask("status", "controller=FAULT state=RECOVERING");
+  failStatus = true;
+  ask("resetstats", "ERR status unavailable");
+  CHECK(metrics.busOff == 1 && attempts.empty() && recoveries == 1);
+}
+
 int main(int argc, char** argv) {
   const struct { const char* name; void (*run)(); } cases[] = {
+    {"commands", commands}, {"statistics", statistics}, {"bad_input", badInput},
+    {"backpressure", backpressure}, {"offline", offline}, {"console_fault", consoleFault},
     {"frames", frames}, {"cadence", cadence}, {"rollover", rollover}, {"late", late},
     {"install_failure", [] { failInstall = true; startupFailure(); }},
     {"start_failure", [] { failStart = true; startupFailure(); }},
