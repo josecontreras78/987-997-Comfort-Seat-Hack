@@ -47,6 +47,10 @@ class Diagnostics {
     }
   }
 
+  void reply(const char *message) {
+    reply("%s", message);
+  }
+
   void command() {
     if (invalid) {
       reply("ERR invalid line\n");
