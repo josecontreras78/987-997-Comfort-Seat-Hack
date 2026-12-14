@@ -18,10 +18,12 @@
 static void disableWiFiAndBT() {
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
   esp_wifi_stop();       esp_wifi_deinit();
-  if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED)
+  if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED) {
     esp_bt_controller_disable();
-  if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE)
+  }
+  if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
     esp_bt_controller_deinit();
+  }
   btStop();
 }
 /* ---- Frame schedule -------------------------------------------------- */
@@ -139,9 +141,13 @@ void loop() {
       } else {
         // Count failed queue submissions, not on-wire delivery failures.
         // Check immediately on the first error, then only at the health tick.
-        if (++enqueueErrors == 1) running = checkBus();
+        if (++enqueueErrors == 1) {
+          running = checkBus();
+        }
         txItems[i].next_due_ms = now + 5;
-        if (!running) break;
+        if (!running) {
+          break;
+        }
       }
     }
   }
