@@ -1,0 +1,32 @@
+name: Firmware
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: sh tests/run.sh
+
+  nano:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
+        with:
+          version: '1.6.0'
+      - name: Install Nano ESP32 toolchain
+        run: |
+          python3 -m pip install pyserial==3.5
+          arduino-cli core update-index
+          arduino-cli core install arduino:esp32@2.0.18-arduino.5
+      - name: Compile and report memory usage
+        run: bash tests/build-nano.sh
